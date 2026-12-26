@@ -187,6 +187,44 @@
   .lights-note { margin-top: 8px; text-align: center; font-size: 12.5px; color: var(--ink-soft); }
   .lights-note:empty { display: none; }
 
+  /* Quiet bell: one calm row. Idle: a round hold-to-start button. Active:
+     the countdown and two small actions. Shown only when the panel has a bell. */
+  .quiet {
+    margin-top: 12px; padding: 12px 14px;
+    display: flex; align-items: center; gap: 14px;
+    background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+    box-shadow: 0 2px 8px var(--shadow);
+    transition: background-color .25s ease, border-color .25s ease;
+  }
+  .quiet[hidden] { display: none; }
+  .quiet.on { background: #FFF6DC; border-color: #E2C98A; }
+  .quiet .q-text { flex: 1; min-width: 0; }
+  .quiet .q-title { font-size: 14px; font-weight: 600; color: var(--ink); letter-spacing: .015em; }
+  .quiet .q-sub { margin-top: 2px; font-size: 12px; line-height: 1.35; color: var(--ink-soft); }
+  .quiet.on .q-sub { color: var(--gold-text); }
+  .q-hold {
+    position: relative; flex: 0 0 auto; width: 52px; height: 52px; padding: 0;
+    border-radius: 50%; border: 1px solid var(--line); background: var(--bg); color: var(--wine);
+    -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; touch-action: manipulation;
+  }
+  .q-hold svg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; }
+  .q-hold .ring {
+    fill: none; stroke: var(--wine); stroke-width: 3; stroke-linecap: round;
+    stroke-dasharray: 100; stroke-dashoffset: 100; opacity: 0;
+    transform: rotate(-90deg); transform-origin: 26px 26px;
+  }
+  .q-hold.holding .ring { opacity: 1; stroke-dashoffset: 0; transition: stroke-dashoffset .9s linear; }
+  .q-hold.busy { opacity: .55; }
+  .q-actions { display: none; gap: 8px; flex: 0 0 auto; }
+  .quiet.on .q-hold { display: none; }
+  .quiet.on .q-actions { display: flex; }
+  .q-actions button {
+    padding: 9px 14px; border-radius: 12px; font-size: 13.5px; font-weight: 600; white-space: nowrap;
+    border: 1px solid var(--line); background: var(--card); color: var(--ink);
+  }
+  .q-actions .q-end { color: var(--wine); }
+  .q-actions button.busy { opacity: .55; }
+
   /* Rename sheet */
   .rename-body { padding: 4px 18px 18px; }
   .rename-body label { display: block; font-size: 13px; color: var(--ink-soft); margin-bottom: 8px; }
@@ -533,6 +571,24 @@
 
   <div class="lights" id="lights"></div>
   <div class="lights-note" id="lights-note"></div>
+
+  <div class="quiet" id="quiet" hidden>
+    <div class="q-text">
+      <div class="q-title" id="q-title">Quiet bell</div>
+      <div class="q-sub" id="q-sub">Press and hold to silence the chime. You get the alert on this phone.</div>
+    </div>
+    <button class="q-hold" id="q-hold" aria-label="Press and hold to turn on the quiet bell">
+      <svg viewBox="0 0 52 52" aria-hidden="true">
+        <circle class="ring" cx="26" cy="26" r="24" pathLength="100"/>
+        <path d="M30.5 16.5a10.5 10.5 0 1 0 6 18.2 8.6 8.6 0 0 1-6-18.2z" fill="currentColor"/>
+      </svg>
+    </button>
+    <div class="q-actions">
+      <button id="q-more">+15 min</button>
+      <button id="q-end" class="q-end">End</button>
+    </div>
+  </div>
+
   <button class="primary wide" id="btn-off">All Off</button>
 
   <div class="grid">
@@ -801,9 +857,20 @@
 
   function nowSec() { return Math.floor(Date.now() / 1000); }
 
+  // What the relay last told us about itself: "" fine, "limit" it is rate-
+  // limiting this network (ntfy.sh allows a fixed number of messages and
+  // requests per address), "net" it could not be reached at all. Used only to
+  // say something more useful than "no confirmation".
+  var relayIssue = "";
+  function relayHint() {
+    return relayIssue === "limit" ? "The message relay (ntfy.sh) is limiting this network for a few minutes. Try again shortly."
+         : relayIssue === "net"   ? "Can't reach the message relay (ntfy.sh) from here. Check this phone's connection."
+         : "";
+  }
+
   function pollTopic(url, since) {
     return fetch(url + since, { cache: "no-store" })
-      .then(function (r) { return r.text(); })
+      .then(function (r) { relayIssue = r.status === 429 ? "limit" : (r.ok ? "" : "net"); return r.text(); })
       .then(function (body) {
         var out = [];
         body.split("\n").forEach(function (line) {
@@ -814,7 +881,21 @@
         });
         return out;
       })
-      .catch(function () { return []; });
+      .catch(function () { relayIssue = "net"; return []; });
+  }
+
+  // Sends one command. Resolves true (sent), false (could not reach the
+  // relay) or "limit" (the relay refused: rate limit). A normal request first
+  // so a real failure is noticed; no-cors as the fallback, which goes through
+  // whatever the CORS headers say.
+  function postCmd(cmd) {
+    return fetch(CMD_URL, { method: "POST", body: cmd })
+      .then(function (r) { if (r.status === 429) { relayIssue = "limit"; return "limit"; } return true; })
+      .catch(function () {
+        return fetch(CMD_URL, { method: "POST", body: cmd, mode: "no-cors" })
+          .then(function () { return true; })
+          .catch(function () { relayIssue = "net"; return false; });
+      });
   }
 
   // A reply from the panel: titled "Panel" (5.6.18 and later) or, from
@@ -831,15 +912,21 @@
   }
 
   // Resolves with the first reply matching `test` within timeoutMs, else "".
+  // Gap before the next look at the relay: gentle at first, slower as the
+  // wait goes on, and slower still when the relay has said it is limiting us
+  // (each look is a request, and the allowance is shared by everything on
+  // this network).
+  function pollDelay(n) { return relayIssue === "limit" ? 6000 : Math.min(1500 + n * 500, 4000); }
+
   function waitReply(since, timeoutMs, test) {
-    var deadline = Date.now() + timeoutMs;
+    var deadline = Date.now() + timeoutMs, looks = 0;
     return new Promise(function (resolve) {
       (function poll() {
         panelReplies(since).then(function (list) {
           for (var i = 0; i < list.length; i++) {
             if (!test || test(list[i].message)) return resolve(list[i].message);
           }
-          if (Date.now() < deadline) setTimeout(poll, 2000); else resolve("");
+          if (Date.now() < deadline) setTimeout(poll, pollDelay(looks++)); else resolve("");
         });
       })();
     });
@@ -858,6 +945,9 @@
     if (m[2]) {
       var parts = m[2].split("|"), lights = [];
       for (var i = 0; i < parts.length; i++) {
+        // The quiet bell rides along as a last pseudo-light: ~quiet=<on>,<minutes left>.
+        var q = /^~quiet=([01]),(\d+)$/.exec(parts[i]);
+        if (q) { st.quiet = { on: q[1] === "1", mins: parseInt(q[2], 10) }; continue; }
         var p = /^(.*)=([01])(?:,(\w+))?$/.exec(parts[i]);
         if (!p) return null;
         lights.push({ name: p[1], on: p[2] === "1", tag: p[3] || "" });
@@ -870,15 +960,15 @@
   function askVersion(timeoutMs) {
     if (verInFlight) return verInFlight;
     var since = nowSec() - 25;
-    var deadline = Date.now() + (timeoutMs || 12000);
+    var deadline = Date.now() + (timeoutMs || 12000), looks = 0;
     fetch(CMD_URL, { method: "POST", body: "ver", mode: "no-cors" }).catch(function () {});
     verInFlight = new Promise(function (resolve) {
       (function poll() {
         pollTopic(VER_URL, since).then(function (list) {
           var found = null;
           list.forEach(function (m) { var st = parseState(m.message); if (st) found = st; });
-          if (found) { lastState = found; lights.apply(found); return resolve(found.version); }
-          if (Date.now() < deadline) setTimeout(poll, 1500); else resolve("");
+          if (found) { lastState = found; lights.apply(found); if (quiet) quiet.apply(found); return resolve(found.version); }
+          if (Date.now() < deadline) setTimeout(poll, pollDelay(looks++)); else resolve("");
         });
       })();
     }).then(function (v) { verInFlight = null; return v; });
@@ -906,18 +996,13 @@
     say("Sending…");
     var since = nowSec() - 1;
 
-    fetch(CMD_URL, { method: "POST", body: cmd })
-      .then(function () { return true; })
-      .catch(function () {
-        return fetch(CMD_URL, { method: "POST", body: cmd, mode: "no-cors" })
-          .then(function () { return true; })
-          .catch(function () { return false; });
-      })
+    postCmd(cmd)
       .then(function (sent) {
         btn.disabled = false;
         btn.textContent = restore;
         btn.classList.remove("confirm");
-        if (!sent) { say("No connection. Try again.", true); return; }
+        if (sent === "limit") { say(relayHint(), true, 9000); return; }
+        if (!sent) { say(relayHint() || "No connection. Try again.", true, 7000); return; }
         say("Sent — waiting for the panel…", false, 20000);
         return waitReply(since, 18000).then(function (reply) {
           if (reply) {
@@ -927,7 +1012,7 @@
             if (/^Restarting/.test(reply)) setTimeout(function () { link.check(); }, 35000);
             else lights.refresh();
           } else {
-            say("Sent, but no confirmation yet — the panel may be reconnecting. It will catch up on its own.", true, 9000);
+            say(relayHint() || "Sent, but no confirmation yet — the panel may be reconnecting. It will catch up on its own.", true, 9000);
             link.check();
           }
         });
@@ -1043,7 +1128,7 @@
         .then(function (reply) {
           if (reply) { say(reply, false, 7000); tick(e.sw, ""); link.online(); refresh(); }
           else {
-            say("No confirmation from the panel \u2014 it may be reconnecting.", true, 8000);
+            say(relayHint() || "No confirmation from the panel \u2014 it may be reconnecting.", true, 8000);
             if (lastState) apply(lastState);   // back to what we last knew
             link.check();
           }
@@ -1091,10 +1176,101 @@
 
     // While the page is open, look again every 30 s so a tap on the panel
     // itself shows here within half a minute. Nothing while hidden.
-    setInterval(function () { if (!document.hidden && lastState && lastState.lights) askVersion(10000); }, 30000);
-    document.addEventListener("visibilitychange", function () { if (!document.hidden && lastState) askVersion(10000); });
+    // Every look is a message to the relay plus several requests, and the
+    // relay's allowance is shared by everything on this network -- so: every
+    // two minutes, and only for ten minutes after the last touch. Opening the
+    // page again, or touching it, wakes it.
+    var lastTouch = Date.now();
+    ["pointerdown", "keydown"].forEach(function (t) { document.addEventListener(t, function () { lastTouch = Date.now(); }, true); });
+    setInterval(function () {
+      if (!document.hidden && lastState && lastState.lights && Date.now() - lastTouch < 600000) askVersion(10000);
+    }, 120000);
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden || !lastState) return;
+      lastTouch = Date.now();
+      askVersion(10000);
+    });
 
     return { apply: apply, refresh: refresh };
+  })();
+
+  // ---- Quiet bell ---------------------------------------------------------
+  // Press and hold (about a second, with a ring filling) to silence the
+  // chime for 15 minutes; once on, the same spot offers +15 min and End. The
+  // panel owns the timer, so it ends by itself even if this phone is gone.
+  var quiet = (function () {
+    var box = document.getElementById("quiet"), title = document.getElementById("q-title"),
+        sub = document.getElementById("q-sub"), hold = document.getElementById("q-hold"),
+        more = document.getElementById("q-more"), end = document.getElementById("q-end");
+    var endsAt = 0, ticker = null, busy = false, holdTimer = null;
+    var SUB_IDLE = "Press and hold to silence the chime. You get the alert on this phone.";
+    var SUB_ON   = "Chime silent. Visitors see the bell was rung.";
+
+    function minsLeft() { return Math.max(0, Math.ceil((endsAt - Date.now()) / 60000)); }
+    function render() {
+      var on = endsAt > Date.now();
+      box.classList.toggle("on", on);
+      if (on) {
+        title.textContent = "Quiet bell \u00b7 " + minsLeft() + " min left";
+        sub.textContent = SUB_ON;
+        if (!ticker) ticker = setInterval(render, 15000);
+      } else {
+        endsAt = 0;
+        title.textContent = "Quiet bell";
+        sub.textContent = SUB_IDLE;
+        if (ticker) { clearInterval(ticker); ticker = null; }
+      }
+    }
+    function apply(st) {
+      if (!st || !st.quiet) { box.hidden = true; return; }   // no bell on this panel (or older firmware)
+      box.hidden = false;
+      endsAt = st.quiet.on ? Date.now() + st.quiet.mins * 60000 : 0;
+      render();
+    }
+
+    function command(cmd, el) {
+      if (busy) return;
+      busy = true; el.classList.add("busy");
+      say("Sending\u2026");
+      var since = nowSec() - 1;
+      postCmd(cmd).then(function (sent) {
+        if (sent === "limit") return "limit";
+        if (!sent) return "net";
+        return waitReply(since, 18000, function (t) { return /^Quiet bell|no doorbell/.test(t); });
+      }).then(function (reply) {
+        busy = false; el.classList.remove("busy");
+        if (reply === "limit" || reply === "net") { say(relayHint() || "No connection. Try again.", true, 8000); return; }
+        if (reply) { say(reply, false, 7000); tick(el, ""); link.online(); setTimeout(function () { askVersion(10000); }, 700); }
+        else say(relayHint() || "No confirmation from the panel \u2014 it may be reconnecting.", true, 8000);
+      });
+    }
+
+    // Hold to start. Lifting early, sliding off, or the system taking the
+    // touch (a scroll) cancels it; a short tap only explains itself.
+    function cancelHold(tapped) {
+      if (!holdTimer) return;
+      clearTimeout(holdTimer); holdTimer = null;
+      hold.classList.remove("holding");
+      if (tapped) say("Press and hold to turn the quiet bell on.", false, 3000);
+    }
+    hold.addEventListener("pointerdown", function (ev) {
+      if (busy || holdTimer) return;
+      ev.preventDefault();
+      hold.classList.add("holding");
+      holdTimer = setTimeout(function () {
+        holdTimer = null;
+        hold.classList.remove("holding");
+        command("quiet on", hold);
+      }, 900);
+    });
+    hold.addEventListener("pointerup",     function () { cancelHold(true); });
+    hold.addEventListener("pointerleave",  function () { cancelHold(false); });
+    hold.addEventListener("pointercancel", function () { cancelHold(false); });
+    hold.addEventListener("contextmenu",   function (ev) { ev.preventDefault(); });
+    more.addEventListener("click", function () { command("quiet +15", more); });
+    end.addEventListener("click",  function () { command("quiet off", end); });
+
+    return { apply: apply };
   })();
 
   // ---- Link check, update offer, update progress ---------------------------
