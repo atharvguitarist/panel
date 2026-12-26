@@ -179,7 +179,7 @@ const char* PHONE_UI_BASE_URL = "https://atharvguitarist.github.io/panel/";
 // straight out of the uploaded .bin -- change ONLY the number. FW_VERSION
 // points past the tag, so every existing use is unchanged, and because it is
 // used everywhere the linker can never strip the tag from the binary.
-const char  FW_VERSION_TAG[] = "PANELFW:5.9.12";
+const char  FW_VERSION_TAG[] = "PANELFW:5.9.13";
 const char* FW_VERSION = FW_VERSION_TAG + 8;
 const char* FW_MANIFEST_PATH = "firmware/manifest.json";
 const char* FW_BINARY_PATH   = "firmware/latest.bin";
@@ -525,6 +525,9 @@ void startFirmwareUpdateCheck();
 void pcfScheduleVerify(unsigned long inMs);
 int  doNtfyPublish(const char *suffix, const char *title, const char *message, const char *priority, const char *actions, int timeoutMs = 4000, const char *seq = nullptr, bool click = false);
 void sendPushNotificationEx(const char *title, const char *message, const char *priority, const char *seq, uint32_t clearMs);
+static void sendRemoteReply(const char *message);
+static void queueStateReply();
+static bool sendBellPush(const char *message, const char *priority);
 void updateWeatherIconDisplay(bool forceReload = false);
 void updateWeather();
 static void weatherTickerReset();
@@ -767,6 +770,7 @@ struct PushNotificationParams {
   char seq[24];
   uint32_t clearMs;
   bool click;
+  bool bell;           // a quiet-mode doorbell alert: the worker reports how it ended (bellPushState)
 };
 volatile bool    fwResultFromSilentCheck = false; // background check: no push, no screen
 char             fwCheckSummary[40] = "Not checked yet"; // shown on Diagnostics
@@ -776,6 +780,17 @@ uint16_t         touchRejectCount = 0;  // touch reads thrown out as impossible 
 uint16_t         pcfStateRestores = 0;  // times the relay chip was found holding the wrong outputs and rewritten
 unsigned long    pcfVerifyDueAt   = 0;  // when to next read the relay chip back (0 = nothing scheduled)
 unsigned long    doorbellPausedUntil = 0; // storm guard: bell ignored until this time
+// Quiet bell: the chime stays silent, the phone gets an urgent alert, and the
+// visitor sees on the panel that the bell was rung. Ends by itself.
+unsigned long    quietEndsAt      = 0;   // millis(); 0 = the bell rings normally
+volatile uint8_t bellPushState    = 0;   // push worker -> loop(): 0 pending, 1 sent, 2 failed
+unsigned long    bellWatchSince   = 0;   // a quiet-mode alert has been in flight since then (0 = none)
+unsigned long    bellNoteUntil    = 0;   // the visitor's caption stays on screen until then (0 = hidden)
+int              quietShownMin    = -1;  // minutes last drawn on the chip
+lv_obj_t        *quietChip        = nullptr;   // "Quiet bell: 12 min" at the top of the bell tile
+lv_obj_t        *bellNote         = nullptr;   // the visitor's caption at the bottom of the bell tile
+const unsigned long QUIET_STEP_MS = 15UL * 60UL * 1000UL;    // default length, and each extension
+const unsigned long QUIET_MAX_MS  = 120UL * 60UL * 1000UL;   // never silent for more than two hours at a stretch
 unsigned long    pcfOfflineSince  = 0;   // 0 = responding; else millis() it stopped
 bool             pcfOfflineNotified = false;
 volatile uint8_t remoteLinkState = 0;   // 0 not set up, 1 connecting, 2 listening
@@ -4000,17 +4015,54 @@ static void toastAnimCb(void *obj, int32_t v) {
   lv_obj_set_style_translate_y((lv_obj_t *)obj, (lv_coord_t)(-48 + (48 * v) / 256), 0);
 }
 static void toastHiddenCb(lv_anim_t *a) { (void)a; if (toastBox) lv_obj_add_flag(toastBox, LV_OBJ_FLAG_HIDDEN); }
-static void toastAnimate(bool in) {
+// In: drops from above the edge and settles with a small spring (the path
+// overshoots by a few pixels and comes back). Out: eases up and away. `from`
+// is where on the 0..256 scale the move starts -- a swipe lets go mid-way.
+static void toastAnimateFrom(bool in, int32_t from) {
   lv_anim_del(toastBox, toastAnimCb);
   lv_anim_t a;
   lv_anim_init(&a);
   lv_anim_set_var(&a, toastBox);
   lv_anim_set_exec_cb(&a, toastAnimCb);
-  lv_anim_set_values(&a, in ? 0 : 256, in ? 256 : 0);
-  lv_anim_set_time(&a, in ? 320 : 220);
-  lv_anim_set_path_cb(&a, in ? lv_anim_path_ease_out : lv_anim_path_ease_in);
+  lv_anim_set_values(&a, from, in ? 256 : 0);
+  lv_anim_set_time(&a, in ? 380 : 220);
+  lv_anim_set_path_cb(&a, in ? lv_anim_path_overshoot : lv_anim_path_ease_in);
   if (!in) lv_anim_set_ready_cb(&a, toastHiddenCb);
   lv_anim_start(&a);
+}
+static void toastAnimate(bool in) { toastAnimateFrom(in, in ? 0 : 256); }
+
+// Swipe the pill up to dismiss it: it follows the finger, and lets go either
+// way -- away if pulled far enough, otherwise back into place. A running
+// update's progress pill is not dismissible.
+static int toastDragY = 0;
+static void toastDragCb(lv_event_t *e) {
+  if (!toastBox || toastSticky) return;
+  lv_event_code_t c = lv_event_get_code(e);
+  if (c == LV_EVENT_PRESSED) {
+    toastDragY = 0;
+    lv_anim_del(toastBox, toastAnimCb);
+  } else if (c == LV_EVENT_PRESSING) {
+    lv_indev_t *in = lv_indev_get_act();
+    if (!in) return;
+    lv_point_t v;
+    lv_indev_get_vect(in, &v);
+    toastDragY += v.y;
+    if (toastDragY > 0) toastDragY = 0;
+    if (toastDragY < -48) toastDragY = -48;
+    lv_obj_set_style_translate_y(toastBox, (lv_coord_t)toastDragY, 0);
+  } else if (c == LV_EVENT_RELEASED || c == LV_EVENT_PRESS_LOST) {
+    int32_t v0 = 256 + (toastDragY * 256) / 48;
+    if (toastDragY < -16) {
+      if (toastTimer) { lv_timer_del(toastTimer); toastTimer = nullptr; }
+      toastAnimateFrom(false, v0);
+    } else if (toastDragY < 0) {
+      toastAnimateFrom(true, v0);
+    } else {
+      toastAnimCb(toastBox, 256);          // a plain tap: just make sure it is settled
+    }
+    toastDragY = 0;
+  }
 }
 void showToast(const char *name, const char *text, ToastKind kind);
 static void toastTimerCb(lv_timer_t *t) {
@@ -4042,7 +4094,8 @@ void showToast(const char *name, const char *text, ToastKind kind) {
     lv_obj_set_style_pad_column(toastBox, 10, 0);
     lv_obj_set_flex_flow(toastBox, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(toastBox, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_clear_flag(toastBox, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(toastBox, LV_OBJ_FLAG_CLICKABLE);                 // so it can be swiped away
+    lv_obj_add_event_cb(toastBox, toastDragCb, LV_EVENT_ALL, nullptr);
     lv_obj_clear_flag(toastBox, LV_OBJ_FLAG_SCROLLABLE);
 
     toastDot = lv_obj_create(toastBox);
@@ -4464,6 +4517,114 @@ void adminBrightnessCb(lv_event_t *e) {
 // Button callbacks
 // =====================================================
 
+// ---- Quiet bell ------------------------------------------------------------
+// Chime relay on for one beat, outside the normal press path (the quiet-mode
+// fallback uses it when the phone alert did not go out).
+static void ringChimeNow(unsigned long now) {
+  pcfSetPin(PCF_DOORBELL_PIN, true);
+  doorbellActive = true;
+  doorbellStartedAt = now;
+}
+
+static unsigned quietMinutesLeft() {
+  if (!quietEndsAt) return 0;
+  long ms = (long)(quietEndsAt - millis());
+  return ms <= 0 ? 0 : (unsigned)((ms + 59999L) / 60000L);
+}
+
+// The small "Quiet bell: 12 min" line at the top of the bell tile. Redrawn
+// only when the minute changes, hidden when the bell is normal again.
+static void quietUiRefresh() {
+  if (!bellTile) return;
+  if (!quietEndsAt) {
+    if (quietChip) lv_obj_add_flag(quietChip, LV_OBJ_FLAG_HIDDEN);
+    quietShownMin = -1;
+    return;
+  }
+  if (!quietChip) {
+    quietChip = lv_label_create(bellTile);
+    lv_obj_set_style_text_font(quietChip, FONT_18, 0);
+  }
+  const uint32_t ac = themeAccent();
+  lv_obj_set_style_text_color(quietChip, lv_color_hex(darkThemeActive ? ac : deepen(ac)), 0);
+  unsigned m = quietMinutesLeft();
+  quietShownMin = (int)m;
+  char b[32];
+  snprintf(b, sizeof(b), "Quiet bell: %u min", m);
+  lv_label_set_text(quietChip, b);
+  lv_obj_align(quietChip, LV_ALIGN_TOP_MID, 0, 16);
+  lv_obj_clear_flag(quietChip, LV_OBJ_FLAG_HIDDEN);
+}
+
+// What the visitor reads after pressing: a caption at the foot of the bell
+// tile that slides up into place (movement only, no fades) and goes after a
+// few seconds.
+static void quietShowNote(const char *text) {
+  if (!bellTile) return;
+  bool fresh = (bellNote == nullptr);
+  if (!bellNote) {
+    bellNote = lv_label_create(bellTile);
+    lv_obj_set_style_text_font(bellNote, FONT_18, 0);
+    lv_obj_set_style_text_align(bellNote, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(bellNote, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(bellNote, lv_obj_get_width(bellTile) - 36);
+  } else if (lv_obj_has_flag(bellNote, LV_OBJ_FLAG_HIDDEN)) {
+    fresh = true;
+  }
+  lv_obj_set_style_text_color(bellNote, lv_color_hex(darkThemeActive ? 0xFEF2BE : 0x1B0505), 0);
+  lv_label_set_text(bellNote, text);
+  lv_obj_align(bellNote, LV_ALIGN_BOTTOM_MID, 0, -20);
+  lv_obj_clear_flag(bellNote, LV_OBJ_FLAG_HIDDEN);
+  if (fresh) {
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, bellNote);
+    lv_anim_set_exec_cb(&a, weatherTickerTransCb);
+    lv_anim_set_values(&a, 14, 0);
+    lv_anim_set_time(&a, 240);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_start(&a);
+  }
+  bellNoteUntil = millis() + 6000UL;
+  if (bellNoteUntil == 0) bellNoteUntil = 1;
+}
+
+// loop(): the timer for quiet mode, the outcome of the alert, the caption.
+// Three compares when nothing is going on.
+static void updateQuietBell() {
+  if (!quietEndsAt && !bellWatchSince && !bellNoteUntil) return;
+  unsigned long now = millis();
+
+  if (quietEndsAt && (long)(now - quietEndsAt) >= 0) {
+    quietEndsAt = 0;
+    logActivityEvent("DOORBELL", "Quiet bell ended");
+    quietUiRefresh();
+    sendRemoteReply("Quiet bell is off. The bell rings normally again.");
+    queueStateReply();
+  } else if (quietEndsAt && (int)quietMinutesLeft() != quietShownMin) {
+    quietUiRefresh();
+  }
+
+  if (bellWatchSince) {
+    uint8_t st = bellPushState;
+    if (st == 1) {
+      bellWatchSince = 0;
+      quietShowNote("They've been notified. Please wait a moment.");
+    } else if (st == 2 || now - bellWatchSince > 8000UL) {
+      // Fail loud: a silent bell whose alert never left is worse than a noisy one.
+      bellWatchSince = 0;
+      ringChimeNow(now);
+      logActivityEvent("DOORBELL", "Quiet bell: alert not confirmed, rang the chime");
+      quietShowNote("Ringing. Please wait a moment.");
+    }
+  }
+
+  if (bellNoteUntil && (long)(now - bellNoteUntil) >= 0) {
+    bellNoteUntil = 0;
+    if (bellNote) lv_obj_add_flag(bellNote, LV_OBJ_FLAG_HIDDEN);
+  }
+}
+
 void doorbellCb(lv_event_t *e) {
   if (firmwareUpdateRunning) return;
   if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
@@ -4508,6 +4669,26 @@ void doorbellCb(lv_event_t *e) {
 
   // Bell was pressed in time - don't show the "Welcome Home" greeting.
   welcomeOverlayPending = false;
+
+  if (quietEndsAt) {
+    // Quiet bell: no chime. The ring animation and a caption tell the visitor
+    // it worked (so nobody keeps hammering the screen); the phone gets an
+    // urgent alert. No Wi-Fi at all, or an alert that does not go out within
+    // a few seconds (updateQuietBell), rings the chime after all.
+    startBellRingAnimation();
+    logActivityEvent("DOORBELL", "Button pressed (quiet)");
+    bellPushState = 0;
+    if (sendBellPush("Someone's at the door. Quiet bell is on.", "urgent")) {
+      bellWatchSince = now ? now : 1;
+      quietShowNote("Ringing. One moment please.");
+    } else {
+      ringChimeNow(now);
+      logActivityEvent("DOORBELL", "Quiet bell: no Wi-Fi, rang the chime");
+      quietShowNote("Ringing. Please wait a moment.");
+    }
+    updateStatus("Status: Doorbell rung (quiet)");
+    return;
+  }
 
   pcfSetPin(PCF_DOORBELL_PIN, true);
   doorbellActive = true;
@@ -5202,7 +5383,11 @@ static void pushWorkerTask(void *param) {
     int code = -1;
     for (int attempt = 0; attempt < 3; attempt++) {
       unsigned long t0 = millis();
-      while (ESP.getMaxAllocHeap() < 44000 && millis() - t0 < 10000UL) vTaskDelay(pdMS_TO_TICKS(250));
+      // A doorbell alert waits at most 3 s for memory, then just tries: a
+      // visitor is standing at the door and loop() will ring the chime if
+      // this has not gone out within 8 s.
+      const unsigned long memWaitMs = p->bell ? 3000UL : 10000UL;
+      while (ESP.getMaxAllocHeap() < 44000 && millis() - t0 < memWaitMs) vTaskDelay(pdMS_TO_TICKS(250));
       xSemaphoreTake(tlsGate, portMAX_DELAY);
       code = doNtfyPublish(p->suffix, p->title, p->message, p->priority, p->actions, 6000, p->seq, p->click);
       xSemaphoreGive(tlsGate);
@@ -5211,6 +5396,7 @@ static void pushWorkerTask(void *param) {
       vTaskDelay(pdMS_TO_TICKS(2000 * (attempt + 1)));
     }
 
+    if (p->bell) bellPushState = (code == 200) ? 1 : 2;
     if (code == 200) {
       if (statPushOk < 65535) statPushOk++;
       if (p->seq[0]) { if (p->clearMs) scheduleClear(p->seq, p->clearMs); else cancelClear(p->seq); }
@@ -5263,6 +5449,21 @@ void sendPushNotificationEx(const char *title, const char *message, const char *
   enqueuePush(p);
 }
 
+// A doorbell alert while the bell is quiet. Returns false when there is no
+// Wi-Fi at all (the caller then rings the chime itself); otherwise the worker
+// reports the outcome in bellPushState.
+static bool sendBellPush(const char *message, const char *priority) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  PushNotificationParams *p = new PushNotificationParams();   // zero-initialised
+  strncpy(p->title, "Doorbell", sizeof(p->title) - 1);
+  strncpy(p->message, message, sizeof(p->message) - 1);
+  strncpy(p->priority, priority, sizeof(p->priority) - 1);
+  p->click = true;
+  p->bell = true;
+  enqueuePush(p);
+  return true;
+}
+
 // =====================================================
 // Remote admin commands (ntfy control channel)
 // =====================================================
@@ -5311,6 +5512,7 @@ enum RemoteCommand : uint8_t {
   RCMD_NAME,      // "name 1 Porch Light": rename an output (digit + text in pendingRemoteArg)
   RCMD_SYNC,      // "sync": check GitHub now for new card files (and firmware)
   RCMD_SETUP,     // installer: "setup outputs 4" / "setup bell off" -> NVS, restart (pendingRemoteArg: "o4" / "b0")
+  RCMD_QUIET,     // "quiet on" (15 min from now) / "quiet +15" (extend) / "quiet off"; pendingRemoteArg[0] = 'o' / 'x' / 'f'
   RCMD_UNKNOWN
 };
 
@@ -5405,6 +5607,18 @@ static void remoteHandleStreamLine(const char *line, time_t minTime) {
   if (strcmp(cmd, "setup bell on") == 0 || strcmp(cmd, "setup bell off") == 0) {
     pendingRemoteArg[0] = 'b'; pendingRemoteArg[1] = (cmd[11] == 'n') ? '1' : '0'; pendingRemoteArg[2] = '\0';
     pendingRemoteCommand = RCMD_SETUP; return;
+  }
+
+  // Quiet bell. Matched before the loose word searches below: "quiet off"
+  // contains "off", which would otherwise switch every light off.
+  if (strncmp(cmd, "quiet", 5) == 0) {
+    if      (strcmp(cmd, "quiet on") == 0)  pendingRemoteArg[0] = 'o';
+    else if (strcmp(cmd, "quiet +15") == 0) pendingRemoteArg[0] = 'x';
+    else if (strcmp(cmd, "quiet off") == 0) pendingRemoteArg[0] = 'f';
+    else { pendingRemoteCommand = RCMD_UNKNOWN; return; }
+    pendingRemoteArg[1] = '\0';
+    pendingRemoteCommand = RCMD_QUIET;
+    return;
   }
 
   // Exact matches, checked first: the phone page sends these.
@@ -6754,6 +6968,10 @@ static void queueStateReply() {
   for (uint8_t i = 0; i < outputCount && n < sizeof(p->message) - 1; i++)
     n += snprintf(p->message + n, sizeof(p->message) - n, "|%s=%d%s",
                   outputs[i].name, outputs[i].on ? 1 : 0, i == motionTarget ? tag : "");
+  // Quiet bell, as a last "light" the page recognises by its name: ~quiet=1,12
+  // (on, minutes left) or ~quiet=0,0. Absent when this panel has no doorbell.
+  if (bellPresent && n + 24 < sizeof(p->message))
+    snprintf(p->message + n, sizeof(p->message) - n, "|~quiet=%d,%u", quietEndsAt ? 1 : 0, quietMinutesLeft());
   strncpy(p->priority, "min", sizeof(p->priority) - 1);
   enqueuePush(p);
 }
@@ -6941,6 +7159,34 @@ static void processRemoteCommand() {
       queueStateReply();
       break;
 
+    case RCMD_QUIET: {
+      if (!bellPresent) {
+        sendRemoteReply("This panel has no doorbell, so there is nothing to quiet.");
+        queueStateReply();
+        break;
+      }
+      unsigned long nowMs = millis();
+      char msg[96];
+      if (pendingRemoteArg[0] == 'f') {
+        quietEndsAt = 0;
+        logActivityEvent("REMOTE", "Quiet bell turned off remotely");
+        snprintf(msg, sizeof(msg), "Quiet bell is off. The bell rings normally.");
+      } else {
+        // 'o': fifteen minutes from now. 'x': fifteen more on top of what is left.
+        unsigned long base = (pendingRemoteArg[0] == 'x' && quietEndsAt) ? quietEndsAt : nowMs;
+        unsigned long newEnd = base + QUIET_STEP_MS;
+        if ((long)(newEnd - nowMs) > (long)QUIET_MAX_MS) newEnd = nowMs + QUIET_MAX_MS;
+        if (newEnd == 0) newEnd = 1;
+        quietEndsAt = newEnd;
+        logActivityEvent("REMOTE", pendingRemoteArg[0] == 'x' ? "Quiet bell extended remotely" : "Quiet bell turned on remotely");
+        snprintf(msg, sizeof(msg), "Quiet bell on for %u min. The chime stays silent; you get the alert.", quietMinutesLeft());
+      }
+      quietUiRefresh();
+      sendRemoteReply(msg);
+      queueStateReply();
+      break;
+    }
+
     case RCMD_HELP: {
       sendRemoteReply(
         "Send me a word:\n"
@@ -6949,6 +7195,7 @@ static void processRemoteCommand() {
         "name 1 Porch Light = rename a light\n"
         "status = how I'm doing\n"
         "restart = reboot\n"
+        "quiet on / quiet +15 / quiet off = silent doorbell\n"
         "upgrade = install the latest firmware\n"
         "sync = fetch new panel files from GitHub\n"
         "update = open the update portal (5 min)");
@@ -7367,6 +7614,7 @@ void createMainUI() {
   // Doorbell tile: present or not per NVS ("bell"), full width for one or
   // two outputs, narrower for a denser grid -- the art scales with it.
   bellTile = nullptr; bellIcon = nullptr; bellRingInner = nullptr; bellRingOuter = nullptr;
+  quietChip = nullptr; bellNote = nullptr; quietShownMin = -1; bellNoteUntil = 0;   // children of the old tile are gone
   if (bellPresent) {
     const int16_t bw = bellTileWidth();
     const float bf = bw / 300.0f;                       // 1.0 for the original width
@@ -7401,6 +7649,8 @@ void createMainUI() {
       if (bf < 0.999f) { lv_img_set_pivot(bellRingOuter, 0, 0); lv_img_set_zoom(bellRingOuter, (uint16_t)(256 * bf)); }
     }
   }
+
+  if (bellTile && quietEndsAt) quietUiRefresh();   // screen rebuilt while the bell is quiet
 
   // No external red wave labels here.
   // The bell icon already includes the red ring marks, and the old LVGL text waves
@@ -10987,6 +11237,7 @@ void loop() {
   lv_timer_handler();
 
   updateDoorbellTimer();
+  updateQuietBell();
   updateMotionSensor();
   if (!motionStableState && !welcomeOverlayArmed && millis() - motionClearedAt >= WELCOME_REARM_MS) {
     welcomeOverlayArmed = true;
