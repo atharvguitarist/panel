@@ -1,15 +1,9 @@
 # Festival calendar for Panel -- written by tools/festival_calendar.py.
-# Lunisolar dates for India (New Delhi sunrise), 2026-2035.
+# Lunisolar dates for India (New Delhi sunrise), 2027-2036.
 # Fixed-date days (New Year, Christmas, Republic Day...) live in the firmware.
 # To correct a date, add a line to config/festivals_overrides.txt instead of
 # editing this file: the next run would overwrite an edit here.
 # key,first day,last day
-holi,2026-03-04,2026-03-04
-rakhi,2026-08-28,2026-08-28
-janmashtami,2026-09-04,2026-09-04
-ganesh_chaturthi,2026-09-14,2026-09-14
-navratri,2026-10-11,2026-10-19
-diwali,2026-11-08,2026-11-11
 holi,2027-03-22,2027-03-22
 rakhi,2027-08-17,2027-08-17
 janmashtami,2027-08-25,2027-08-25
@@ -64,3 +58,9 @@ janmashtami,2035-08-26,2035-08-26
 ganesh_chaturthi,2035-09-05,2035-09-05
 navratri,2035-10-02,2035-10-10
 diwali,2035-10-30,2035-11-02
+holi,2036-03-12,2036-03-12
+rakhi,2036-08-07,2036-08-07
+janmashtami,2036-08-14,2036-08-15
+ganesh_chaturthi,2036-08-24,2036-08-24
+navratri,2036-09-20,2036-09-28
+diwali,2036-10-18,2036-10-21
